@@ -202,7 +202,8 @@ final class DocumentModel {
 
     // MARK: 外部更新
 
-    private func reloadFromDisk() {
+    /// ディスクを読み直して反映する（監視の知らせで呼ぶ）。
+    func reloadFromDisk() {
         let newText: String, newFormat: FileFormat
         do {
             (newText, newFormat) = try Self.readText(at: url)
@@ -224,12 +225,13 @@ final class DocumentModel {
             return
         }
         retriedEmptyRead = false
+        // 改行コードや BOM だけが変わることもあるので、本文が同じでも覚え直す（次の保存で元に戻さないように）
+        format = newFormat
         // 自分の保存（内容が同じ）ならここで止まる
         guard newText != savedText else {
             pendingDiskText = nil
             return
         }
-        format = newFormat
         if isDirty || isEditing {
             pendingDiskText = newText
         } else {

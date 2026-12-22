@@ -20,6 +20,17 @@ struct DocumentIOTests {
         #expect(saved == original)
     }
 
+    /// 改行が混じったファイルは多いほうにそろえる（同数は CRLF）。
+    @Test func mixedLineEndingsFollowTheMajority() throws {
+        func lineEnding(_ source: String) throws -> String {
+            try TextFile.decode(Data(source.utf8)).1.lineEnding
+        }
+        #expect(try lineEnding("a\nb\r\nc\n") == "\n")
+        #expect(try lineEnding("a\r\nb\nc\r\n") == "\r\n")
+        #expect(try lineEnding("a\r\nb\n") == "\r\n")
+        #expect(try lineEnding("a\rb\r") == "\r\n")
+    }
+
     @Test func shiftJISIsReadAndWrittenBack() throws {
         let original = "日本語のテキスト\n".data(using: .shiftJIS)!
         let (text, format, saved) = try roundTrip(original)

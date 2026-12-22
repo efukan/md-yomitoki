@@ -21,11 +21,25 @@ enum TextFile {
         } else {
             throw FileReadRefusal.unsupportedEncoding
         }
-        if text.utf8.contains(13) { format.lineEnding = "\r\n" }
+        if text.utf8.contains(13) { format.lineEnding = lineEnding(of: text) }
         let normalized = text
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
         return (normalized, format)
+    }
+
+    /// 改行が混じったファイルは多いほうにそろえる（同数は CRLF）。CRLF の行が1行混じっただけの LF のファイルを、
+    /// 保存で全行 CRLF にしないように。CR を含むのに LF が1つも無いファイルは CRLF。
+    private static func lineEnding(of text: String) -> String {
+        var crlf = 0, lf = 0
+        var previous: UInt8 = 0
+        for byte in text.utf8 {
+            if byte == 10 {
+                if previous == 13 { crlf += 1 } else { lf += 1 }
+            }
+            previous = byte
+        }
+        return crlf >= lf ? "\r\n" : "\n"
     }
 }
 
