@@ -2,6 +2,37 @@ import Testing
 @testable import MDYomitoki
 
 struct LineDiffTests {
+    /// 大きい文書は、相手側に無い行を除いてから比べる。印の位置は小さい文書と同じ。
+    @Test func largeDocumentKeepsExactMarks() {
+        let old = (1...3000).map { "行 \($0)" }
+        var new = old
+        new[99] = "書き換え"
+        new.insert("足した", at: 1500)
+        new.remove(at: 2500)
+        let changes = LineDiff.changes(from: old.joined(separator: "\n"), to: new.joined(separator: "\n"))
+        #expect(changes.changed == [100...100, 1501...1501])
+        #expect(changes.deletedBefore == [2501])
+        #expect(changes.removed[100]?.text == "行 100")
+    }
+
+    /// 大きい文書がほぼ全部書き換わる（翻訳・表の作り直しなど）。共通なのは空行だけ。かたまりの外の行は、前後で同じ並びになる。
+    @Test func rewritingEveryParagraphOfALargeDocumentIsFastAndConsistent() {
+        let old = (0..<10_000).map { $0 % 10 == 9 ? "" : "旧の行 \($0)" }
+        let new = (0..<10_400).map { $0 % 13 == 12 ? "" : "新の行 \($0)" }
+        var hunks: [LineHunk] = []
+        let elapsed = ContinuousClock().measure {
+            hunks = LineDiff.hunks(from: old.map { Substring($0) }, to: new.map { Substring($0) })
+        }
+        // 除かずに比べると、M1 で数秒かかる
+        #expect(elapsed < .seconds(1.5))
+
+        var rebuilt = old
+        for hunk in hunks.reversed() {
+            rebuilt.replaceSubrange(hunk.old, with: new[hunk.new])
+        }
+        #expect(rebuilt == new)
+    }
+
     @Test func identicalTextHasNoChanges() {
         #expect(LineDiff.changes(from: "a\nb", to: "a\nb").isEmpty)
     }

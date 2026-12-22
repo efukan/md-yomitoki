@@ -148,6 +148,8 @@ enum LineDiff {
     /// 片側がこの文字数を超える時だけ、長い共通部分を省いて変わった所の前後を残す（吹き出しに変わった所が収まるように）。
     static let inlineElideOver = 300
     static let inlineContext = 40
+    /// これより行の多い文書は、相手側に無い行を先に除いてから比べる（`changedOffsets`）。
+    static let pruneOver = 2000
 
     /// 書記素単位で比べる（濁点などを分けない）。比べない時は nil。
     static func inlineDiff(from old: String, to new: String) -> InlineDiff? {
@@ -302,17 +304,36 @@ enum LineDiff {
         text.split(separator: "\n", omittingEmptySubsequences: false)
     }
 
+    /// 消えた行（old の位置）と入った行（new の位置）。
+    ///
+    /// `difference(from:)` は変わった行が多いほど重く、10,000 行が全部書き換わると 1 回で数秒かかる（macOS 15 の
+    /// 標準ライブラリはメモリも変わった行数の2乗で、計算上 約 1.6GB）。大きい文書では、相手側に同じ行が無い行は
+    /// 共通になり得ないので、先に除いて残りだけを比べる（共通の行の数は変わらない）。同じ長さの揃え方が複数ある時に
+    /// どの行が選ばれるかは変わることがあるので、小さい文書はそのまま比べる。行の並べ替えは除ける行が無いので速くならない。
+    private static func changedOffsets(from old: [Substring], to new: [Substring]) -> (removed: Set<Int>, inserted: Set<Int>) {
+        var oldIndices = Array(old.indices), newIndices = Array(new.indices)
+        var removed = Set<Int>()
+        var inserted = Set<Int>()
+        if max(old.count, new.count) > pruneOver {
+            let inOld = Set(old), inNew = Set(new)
+            removed = Set(oldIndices.filter { !inNew.contains(old[$0]) })
+            inserted = Set(newIndices.filter { !inOld.contains(new[$0]) })
+            oldIndices.removeAll { removed.contains($0) }
+            newIndices.removeAll { inserted.contains($0) }
+        }
+        for change in newIndices.map({ new[$0] }).difference(from: oldIndices.map({ old[$0] })) {
+            switch change {
+            case .remove(let offset, _, _): removed.insert(oldIndices[offset])
+            case .insert(let offset, _, _): inserted.insert(newIndices[offset])
+            }
+        }
+        return (removed, inserted)
+    }
+
     /// 両方の配列を共通の行で揃えながら歩き、続けて削除・追加された行をひとかたまりにする。
     /// 追加を含むかたまりは「変更」（削除もあれば書き換え）、削除だけのかたまりは「削除の位置」になる。
     static func hunks(from oldLines: [Substring], to newLines: [Substring]) -> [LineHunk] {
-        var removed = Set<Int>()
-        var inserted = Set<Int>()
-        for change in newLines.difference(from: oldLines) {
-            switch change {
-            case .remove(let offset, _, _): removed.insert(offset)
-            case .insert(let offset, _, _): inserted.insert(offset)
-            }
-        }
+        let (removed, inserted) = changedOffsets(from: oldLines, to: newLines)
         var hunks: [LineHunk] = []
         var i = 0, j = 0
         while i < oldLines.count || j < newLines.count {
@@ -340,14 +361,7 @@ enum LineDiff {
 
     /// 古い行（0 始まり）が新しいテキストのどの行に残ったか。削除・書き換えられた行は nil。
     static func lineMap(from oldLines: [Substring], to newLines: [Substring]) -> [Int?] {
-        var removed = Set<Int>()
-        var inserted = Set<Int>()
-        for change in newLines.difference(from: oldLines) {
-            switch change {
-            case .remove(let offset, _, _): removed.insert(offset)
-            case .insert(let offset, _, _): inserted.insert(offset)
-            }
-        }
+        let (removed, inserted) = changedOffsets(from: oldLines, to: newLines)
         var map = [Int?](repeating: nil, count: oldLines.count)
         var i = 0, j = 0
         while i < oldLines.count {
