@@ -336,7 +336,27 @@ struct EditorView: NSViewRepresentable {
                 index += 1
             }
             menu.insertItem(.separator(), at: index)
+            let copyLocation = NSMenuItem(title: "場所をコピー", action: #selector(copyLocationSelected(_:)), keyEquivalent: "")
+            copyLocation.target = self
+            copyLocation.representedObject = lines(forMenuAt: charIndex)
+            menu.insertItem(copyLocation, at: index + 1)
+            menu.insertItem(.separator(), at: index + 2)
             return menu
+        }
+
+        @objc private func copyLocationSelected(_ sender: NSMenuItem) {
+            guard let lines = sender.representedObject as? ClosedRange<Int> else { return }
+            model.copyLocation(lines: lines)
+        }
+
+        /// 右クリックした所の行。選んでいる範囲の中なら、その範囲の行（行末の改行まで選んでいても次の行は含めない）。
+        func lines(forMenuAt index: Int) -> ClosedRange<Int> {
+            let selection = textView.selectedRange(), string = textView.string as NSString
+            guard selection.length > 0, (selection.location...NSMaxRange(selection)).contains(index) else {
+                let line = lineNumber(at: index, in: string)
+                return line...line
+            }
+            return lineNumber(at: selection.location, in: string)...lineNumber(at: NSMaxRange(selection) - 1, in: string)
         }
 
         @objc private func formatMenuItemSelected(_ sender: NSMenuItem) {

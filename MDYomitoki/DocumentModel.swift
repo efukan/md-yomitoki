@@ -79,6 +79,7 @@ final class DocumentModel {
     private(set) var bookmarks: [Bookmark] = []
     /// 付箋の行番号が指している内容。本文が変わったら、ここからの差分で付箋を追従させる。
     @ObservationIgnored private var bookmarkText = ""
+    @ObservationIgnored private let bookmarkStore: BookmarkStore
 
     /// 最後にディスクから読んだ／ディスクへ書いた内容
     @ObservationIgnored private var savedText = ""
@@ -128,9 +129,12 @@ final class DocumentModel {
     @ObservationIgnored var onExternalUpdate: (() -> Void)?
     /// 操作できなかったことを知らせる（題と説明）。テストはダイアログを出さずに受け取る。
     @ObservationIgnored var showNotice: @MainActor (String, String) -> Void = DocumentModel.runAlert
+    /// メモのある付箋を外してよいか確かめる（消えるメモの件数）。テストはダイアログを出さずに答える。
+    @ObservationIgnored var confirmRemovingMemos: @MainActor (Int) -> Bool = DocumentModel.runMemoAlert
 
-    init(url: URL) {
+    init(url: URL, bookmarkStore: BookmarkStore = BookmarkStore()) {
         self.url = url
+        self.bookmarkStore = bookmarkStore
         scrollPosition = ScrollMemory.load(for: url) ?? ScrollPosition()
     }
 
@@ -159,10 +163,10 @@ final class DocumentModel {
             loadReviewedBaseline()
             loadError = nil
             refreshModifiedAt()
-            let stored = BookmarkStore.load(for: url)
+            let stored = bookmarkStore.load(for: url)
             bookmarks = Bookmarks.relocate(stored, in: text)
             bookmarkText = text
-            if bookmarks != stored { BookmarkStore.save(bookmarks, for: url) }
+            if bookmarks != stored { bookmarkStore.save(bookmarks, for: url) }
             watcher = FileWatcher(url: url) { [weak self] in self?.reloadFromDisk() }
             // 前回 git HEAD と比較していたなら引き継ぐ（git 管理外なら黙って通常の基準のまま）
             if AppSettings.shared.compareWithGitHead {
@@ -818,15 +822,16 @@ final class DocumentModel {
     func toggleBookmark(lines: [Int]) {
         updateBookmarks()
         let targets = Set(lines)
-        if bookmarks.contains(where: { targets.contains($0.line) }) {
-            bookmarks.removeAll { targets.contains($0.line) }
-        } else {
-            let textLines = text.split(separator: "\n", omittingEmptySubsequences: false)
-            guard let line = lines.first, textLines.indices.contains(line - 1) else { return }
-            bookmarks.append(Bookmark(line: line, snippet: Bookmarks.snippet(of: textLines[line - 1])))
-            bookmarks.sort { $0.line < $1.line }
+        let existing = bookmarks.filter { targets.contains($0.line) }
+        guard existing.isEmpty else {
+            remove(existing)
+            return
         }
-        BookmarkStore.save(bookmarks, for: url)
+        let textLines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        guard let line = lines.first, textLines.indices.contains(line - 1) else { return }
+        bookmarks.append(Bookmark(line: line, snippet: Bookmarks.snippet(of: textLines[line - 1])))
+        bookmarks.sort { $0.line < $1.line }
+        bookmarkStore.save(bookmarks, for: url)
     }
 
     /// ⌘D：エディタではカーソルの行、プレビューでは画面上部に見えている要素。
@@ -840,14 +845,47 @@ final class DocumentModel {
         }
     }
 
-    func removeBookmark(line: Int) {
-        bookmarks.removeAll { $0.line == line }
-        BookmarkStore.save(bookmarks, for: url)
+    func removeBookmark(_ id: Bookmark.ID) {
+        remove(bookmarks.filter { $0.id == id })
     }
+
+    /// 付箋を外す。メモがあれば先に確かめる（⌘Z で戻す形にしないのは、外部更新のたびに取り消しの履歴が消えるため）。
+    private func remove(_ targets: [Bookmark]) {
+        let memoCount = targets.filter { $0.memo != nil }.count
+        guard memoCount == 0 || confirmRemovingMemos(memoCount) else { return }
+        // 確かめている間に外部更新で行が移ることがあるので、行番号ではなく目印で外す
+        let ids = Set(targets.map(\.id))
+        bookmarks.removeAll { ids.contains($0.id) }
+        bookmarkStore.save(bookmarks, for: url)
+    }
+
+    private static func runMemoAlert(memoCount: Int) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "メモのある付箋を外しますか？"
+        alert.informativeText = "付箋を外すと、書いたメモ（\(memoCount)件）も消えます。取り消せません。"
+        let remove = alert.addButton(withTitle: "付箋を外す")
+        remove.hasDestructiveAction = true
+        remove.keyEquivalent = ""  // return の押し間違えで消さない
+        alert.addButton(withTitle: "キャンセル").keyEquivalent = "\u{1b}"
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    /// 付箋のメモを書き換える（空なら消す）。入力のたびに呼び、入力欄がどう閉じても書いた分が残るようにする。
+    func setMemo(_ memo: String, for id: Bookmark.ID) {
+        updateBookmarks()
+        guard let index = bookmarks.firstIndex(where: { $0.id == id }) else { return }
+        let trimmed = memo.trimmingCharacters(in: .whitespacesAndNewlines)
+        let newMemo = trimmed.isEmpty ? nil : trimmed
+        guard bookmarks[index].memo != newMemo else { return }
+        bookmarks[index].memo = newMemo
+        bookmarkStore.save(bookmarks, for: url)
+    }
+
+    var memoCount: Int { bookmarks.count { $0.memo != nil } }
 
     func removeAllBookmarks() {
         bookmarks = []
-        BookmarkStore.save(bookmarks, for: url)
+        bookmarkStore.save(bookmarks, for: url)
     }
 
     func goToBookmark(line: Int) {
@@ -856,6 +894,50 @@ final class DocumentModel {
         case .preview: preview?.jump(toLine: line)
         case .editor: editor?.jump(toLine: line)
         }
+    }
+
+    // MARK: 直し依頼と場所のコピー
+
+    /// メモのある付箋をまとめた「直し依頼」。行番号と引用は、画面に出ている本文（未保存の編集を含む）のもの。
+    func fixRequest() async -> String? {
+        updateBookmarks()
+        return Bookmarks.fixRequest(for: bookmarks, in: text, path: await projectPath())
+    }
+
+    func copyFixRequest() {
+        Task {
+            if let request = await fixRequest() { Self.copy(request) }
+        }
+    }
+
+    func copyLocation(of id: Bookmark.ID) {
+        updateBookmarks()
+        guard let bookmark = bookmarks.first(where: { $0.id == id }) else { return }
+        copyLocation(lines: bookmark.line...bookmark.line)
+    }
+
+    /// 「変更」欄の行。描き直しを待っている間は、一覧の行番号が古いので断る。
+    func copyLocation(of item: ChangeItem) {
+        guard marksAreCurrent else {
+            NSSound.beep()
+            return
+        }
+        copyLocation(lines: item.lines)
+    }
+
+    func copyLocation(lines: ClosedRange<Int>) {
+        Task { Self.copy(Bookmarks.location(path: await projectPath(), lines: lines)) }
+    }
+
+    /// ディスクを見るので、メインスレッドの外で調べる。
+    private func projectPath() async -> String {
+        let url = url
+        return await Task.detached(priority: .userInitiated) { ProjectRoot.path(of: url) }.value
+    }
+
+    private static func copy(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
     }
 
     /// 「最新の更新」は外部更新だけを指すので、自分の編集では消す。
@@ -903,7 +985,7 @@ final class DocumentModel {
             self.bookmarkText = text
             if updated != self.bookmarks {
                 self.bookmarks = updated
-                BookmarkStore.save(updated, for: url)
+                bookmarkStore.save(updated, for: url)
             }
         }
         if let fragment = pendingFragment {
@@ -930,7 +1012,7 @@ final class DocumentModel {
         bookmarkText = text
         guard updated != bookmarks else { return }
         bookmarks = updated
-        BookmarkStore.save(updated, for: url)
+        bookmarkStore.save(updated, for: url)
     }
 
     // MARK: スクロール位置

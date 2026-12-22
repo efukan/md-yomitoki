@@ -27,6 +27,19 @@ struct EditorLineNumberTests {
             + layoutManager.location(forGlyphAt: glyph).y + textView.textContainerOrigin.y
     }
 
+    /// 右クリックの「場所をコピー」。「一行目\n」は 4 文字。
+    @Test func menuLinesComeFromTheSelectionOrTheClickedLine() {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".md")
+        let coordinator = EditorView.Coordinator(model: DocumentModel(url: url))
+        defer { coordinator.tearDown() }
+        coordinator.textView.string = "一行目\n二行目\n三行目\n"
+        coordinator.textView.setSelectedRange(NSRange(location: 1, length: 7))  // 二行目の改行まで
+        #expect(coordinator.lines(forMenuAt: 5) == 1...2)
+        #expect(coordinator.lines(forMenuAt: 9) == 3...3)  // 選んでいる範囲の外
+        coordinator.textView.setSelectedRange(NSRange(location: 0, length: 0))
+        #expect(coordinator.lines(forMenuAt: 5) == 2...2)
+    }
+
     @Test func numbersStayOnTheirLinesWhileTyping() throws {
         try withEditor { textView, marks in
             textView.setSelectedRange(NSRange(location: 3, length: 0))

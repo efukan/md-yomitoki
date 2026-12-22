@@ -4,10 +4,10 @@ import Testing
 
 @MainActor
 /// 一時ファイルに書いて開く。テストはアプリと同じ保存データを使うので、基準の写しは後で消す。
-func withDocument(_ content: String, _ body: (DocumentModel, URL) async throws -> Void) async throws {
+func withDocument(_ content: String, bookmarkStore: BookmarkStore = BookmarkStore(), _ body: @MainActor (DocumentModel, URL) async throws -> Void) async throws {
     let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".md")
     try Data(content.utf8).write(to: url)
-    let model = DocumentModel(url: url)
+    let model = DocumentModel(url: url, bookmarkStore: bookmarkStore)
     defer {
         BaselineStore.shared.waitUntilFinished()
         try? FileManager.default.removeItem(at: BaselineStore.shared.fileURL(for: url.path))

@@ -73,6 +73,8 @@ struct ChangeItem: Hashable {
 
     /// 変わった範囲の先頭行（削除なら削除の位置）
     let line: Int
+    /// 変わった行の範囲（「場所をコピー」用。末尾の改行の後の、ファイルには無い行は入れない。削除は位置の行）
+    let lines: ClosedRange<Int>
     let kind: Kind
     /// 直近の外部更新に含まれる
     let isLatest: Bool
@@ -86,10 +88,13 @@ extension LineChanges {
         func firstSnippet(_ lines: some Sequence<Substring>) -> String {
             lines.lazy.map { Bookmarks.snippet(of: $0) }.first { !$0.isEmpty } ?? ""
         }
+        let lineCount = max(1, lines.last?.isEmpty == true ? lines.count - 1 : lines.count)
+        func location(_ range: ClosedRange<Int>) -> ClosedRange<Int> { range.clamped(to: 1...lineCount) }
         var items: [ChangeItem] = []
         for range in changed where range.lowerBound <= lines.count {
             items.append(ChangeItem(
                 line: range.lowerBound,
+                lines: location(range),
                 kind: removed[range.lowerBound] == nil ? .added : .rewritten,
                 isLatest: latest.changed.contains { $0.overlaps(range) },
                 snippet: firstSnippet(lines[(range.lowerBound - 1)..<min(range.upperBound, lines.count)])
@@ -97,7 +102,10 @@ extension LineChanges {
         }
         for line in deletedBefore {
             let gone = removed[line]?.text.split(separator: "\n", omittingEmptySubsequences: false) ?? []
-            items.append(ChangeItem(line: line, kind: .deleted, isLatest: latest.deletedBefore.contains(line), snippet: firstSnippet(gone)))
+            items.append(ChangeItem(
+                line: line, lines: location(line...line), kind: .deleted,
+                isLatest: latest.deletedBefore.contains(line), snippet: firstSnippet(gone)
+            ))
         }
         return items.sorted { $0.line < $1.line }
     }

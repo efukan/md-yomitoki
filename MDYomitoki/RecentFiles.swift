@@ -26,16 +26,26 @@ struct RecentFile: Codable, Hashable, Identifiable {
 }
 
 enum ProjectRoot {
-    /// ファイルの親フォルダを遡り、.git（フォルダ。worktree・サブモジュールではファイル）のあるフォルダの名前を返す。
-    /// 見つからなければ親フォルダの名前。ディスクを見るので、メインスレッドの外で呼ぶ。
-    static func name(for url: URL, exists: (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) }) -> String {
-        let parent = url.deletingLastPathComponent()
-        var directory = parent
+    /// ファイルの親フォルダを遡り、.git（フォルダ。worktree・サブモジュールではファイル）のあるフォルダを返す。
+    /// ディスクを見るので、ここの関数はどれもメインスレッドの外で呼ぶ。
+    static func folder(for url: URL, exists: (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) }) -> URL? {
+        var directory = url.deletingLastPathComponent()
         while directory.path != "/" {
-            if exists(directory.appendingPathComponent(".git")) { return directory.lastPathComponent }
+            if exists(directory.appendingPathComponent(".git")) { return directory }
             directory = directory.deletingLastPathComponent()
         }
-        return parent.lastPathComponent
+        return nil
+    }
+
+    /// プロジェクトのフォルダの名前。見つからなければ親フォルダの名前。
+    static func name(for url: URL, exists: (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) }) -> String {
+        (folder(for: url, exists: exists) ?? url.deletingLastPathComponent()).lastPathComponent
+    }
+
+    /// プロジェクトのフォルダからの相対パス。見つからなければ絶対パス。
+    static func path(of url: URL, exists: (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) }) -> String {
+        guard let folder = folder(for: url, exists: exists) else { return url.path }
+        return String(url.path.dropFirst(folder.path.count + 1))
     }
 }
 

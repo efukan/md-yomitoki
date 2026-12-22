@@ -231,6 +231,17 @@ struct LineDiffTests {
         #expect(items.map(\.line) == items.map(\.line).sorted())
     }
 
+    @Test func changeItemsKnowTheirLinesInTheFile() {
+        func lines(from old: String, to new: String) -> [ClosedRange<Int>] {
+            LineDiff.changes(from: old, to: new)
+                .items(in: new.split(separator: "\n", omittingEmptySubsequences: false), latest: LineChanges()).map(\.lines)
+        }
+        #expect(lines(from: "a\nb\nc\n", to: "a\nx\ny\nc\n") == [2...3])
+        // 末尾の削除は最後の行の後ろを指すので、ファイルにある行に収める
+        #expect(lines(from: "a\nb\nc\n", to: "a\nb\n") == [2...2])
+        #expect(lines(from: "a\nb", to: "a") == [1...1])
+    }
+
     @Test func sectionLinesFindHeadingsAboveChanges() {
         // 見出しは 1・4・8 行目。5 行目の変更は 4 行目の節、3〜8 行目の変更は 1・4・8 行目の節。
         let headings = [1, 4, 8]

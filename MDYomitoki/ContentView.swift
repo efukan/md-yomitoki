@@ -10,6 +10,8 @@ struct ContentView: View {
     /// サイドバーの「付箋」欄を開いているか
     @State private var bookmarksExpanded = true
     @State private var confirmsRemovingAllBookmarks = false
+    /// メモを書いている付箋（行番号ではなく目印で覚えるので、書いている間に行がずれても入力欄は開いたまま）
+    @State private var editingMemo: Bookmark.ID?
     /// 畳んでいる見出し（`OutlineFold` のキー）
     @State private var collapsedHeadings: Set<String> = []
     /// サイドバー全体の高さ（変更・付箋の欄の上限を決める）
@@ -52,7 +54,7 @@ struct ContentView: View {
 
     /// サイドバーは上から「変更」「付箋」「見出し」の3つの欄に分け、別々にスクロールする（見出しの多い文書の下の方を
     /// 読んでいても、変更の一覧へ戻るためにスクロールしなくて済むように。変更が多くても付箋が隠れないように）。
-    /// 変更と付箋は 0 件なら欄ごと出さず、中身の高さだけ取り、上限（変更はサイドバーの 3 割、付箋は 2 割）を
+    /// 変更と付箋は 0 件なら欄ごと出さず、中身の高さだけ取り、上限（どちらもサイドバーの 3 割）を
     /// 超えたらその欄の中でスクロールする。残りを見出し一覧が使う。
     private var sidebar: some View {
         VStack(spacing: 0) {
@@ -84,6 +86,8 @@ struct ContentView: View {
                                 .contextMenu {
                                     Button("この変更を戻す") { model.revertChange(line: item.line) }
                                     Button("この変更を確認済みにする") { model.acceptChange(line: item.line) }
+                                    Divider()
+                                    Button("場所をコピー") { model.copyLocation(of: item) }
                                 }
                         }
                     }
@@ -99,21 +103,36 @@ struct ContentView: View {
     private var bookmarksSection: some View {
         VStack(alignment: .leading, spacing: 0) {
             SidebarHeader(title: "付箋") {
+                if model.memoCount > 0 { CopyRequestButton(count: model.memoCount) { model.copyFixRequest() } }
                 SectionToggle(count: model.bookmarks.count, isExpanded: $bookmarksExpanded, noun: "付箋")
             }
             .padding(.top, 8)
-            .contextMenu { removeAllBookmarksButton }
+            .contextMenu {
+                copyRequestButton
+                Divider()
+                removeAllBookmarksButton
+            }
             if bookmarksExpanded {
-                CappedScrollView(maxHeight: max(72, sidebarHeight * 0.2)) {
+                CappedScrollView(maxHeight: max(96, sidebarHeight * 0.3)) {
                     VStack(alignment: .leading, spacing: 0) {
-                        ForEach(model.bookmarks, id: \.self) { bookmark in
+                        ForEach(model.bookmarks) { bookmark in
                             BookmarkRow(bookmark: bookmark) {
                                 model.goToBookmark(line: bookmark.line)
                             }
                             .contextMenu {
-                                Button("この付箋を外す") { model.removeBookmark(line: bookmark.line) }
+                                Button(bookmark.memo == nil ? "メモを書く…" : "メモを編集…") { editingMemo = bookmark.id }
+                                Button("場所をコピー") { model.copyLocation(of: bookmark.id) }
                                 Divider()
+                                copyRequestButton
+                                Divider()
+                                Button("この付箋を外す") { model.removeBookmark(bookmark.id) }
                                 removeAllBookmarksButton
+                            }
+                            .popover(isPresented: Binding(
+                                get: { editingMemo == bookmark.id },
+                                set: { if !$0, editingMemo == bookmark.id { editingMemo = nil } }
+                            ), arrowEdge: .trailing) {
+                                MemoEditor(memo: bookmark.memo ?? "") { model.setMemo($0, for: bookmark.id) }
                             }
                         }
                     }
@@ -127,7 +146,14 @@ struct ContentView: View {
         ) {
             Button("すべて外す", role: .destructive) { model.removeAllBookmarks() }
             Button("キャンセル", role: .cancel) {}
+        } message: {
+            if model.memoCount > 0 { Text("書いたメモ（\(model.memoCount)件）も消えます。取り消せません。") }
         }
+    }
+
+    private var copyRequestButton: some View {
+        Button("直し依頼をコピー") { model.copyFixRequest() }
+            .disabled(model.memoCount == 0)
     }
 
     private var removeAllBookmarksButton: some View {
@@ -590,7 +616,71 @@ private struct SidebarHeader<Accessory: View>: View {
     }
 }
 
-/// 付箋の1行。行頭の抜粋と行番号を出し、マウスを載せると外すボタン（×）を出す。
+/// 「付箋」欄の見出しのボタン（メモがある時だけ出す）。コピーしたら、少しの間チェックに変えて知らせる。
+private struct CopyRequestButton: View {
+    let count: Int
+    let action: () -> Void
+    @State private var copies = 0
+    @State private var showsCopied = false
+
+    var body: some View {
+        Button("直し依頼をコピー", systemImage: showsCopied ? "checkmark" : "doc.on.doc") {
+            action()
+            copies += 1
+        }
+        .labelStyle(.iconOnly)
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .buttonStyle(.borderless)
+        .help("直し依頼をコピー（メモのある付箋 \(count)件を、場所と引用を付けてまとめる）")
+        .task(id: copies) {
+            guard copies > 0 else { return }
+            showsCopied = true
+            try? await Task.sleep(for: .seconds(1.5))
+            if !Task.isCancelled { showsCopied = false }
+        }
+    }
+}
+
+/// 付箋のメモの入力欄。入力のたびに保存するので、外のクリックやウィンドウを閉じる操作で消えても書いた分は残る。
+/// esc は書く前のメモに戻して閉じる。変換中の return と esc は入力メソッドが受け取るので、ここには届かない。
+private struct MemoEditor: View {
+    let save: (String) -> Void
+    @State private var text: String
+    @State private var original: String
+    @State private var selection: TextSelection?
+    @FocusState private var isFocused: Bool
+    @Environment(\.dismiss) private var dismiss
+
+    init(memo: String, save: @escaping (String) -> Void) {
+        self.save = save
+        _text = State(initialValue: memo)
+        _original = State(initialValue: memo)
+    }
+
+    var body: some View {
+        TextField("気づいたこと・直してほしいこと", text: $text, selection: $selection, axis: .vertical)
+            .textFieldStyle(.roundedBorder)
+            // 折り返してもポップオーバーは伸びないので、先に3行分の高さを取る
+            .lineLimit(3, reservesSpace: true)
+            .frame(width: 280)
+            .focused($isFocused)
+            .onSubmit { dismiss() }
+            .onExitCommand {
+                save(original)
+                dismiss()
+            }
+            .onChange(of: text) { _, text in save(text) }
+            .onAppear { isFocused = true }
+            // フォーカスが移ると全体が選ばれ、打ち始めると前のメモが消えるので、カーソルを末尾に置く
+            .onChange(of: isFocused) { _, focused in
+                if focused { selection = TextSelection(insertionPoint: text.endIndex) }
+            }
+            .padding(12)
+    }
+}
+
+/// 付箋の1行。行頭の抜粋と行番号を出し、メモがあれば抜粋の下に1行で出す（全文はツールチップ）。
 private struct BookmarkRow: View {
     let bookmark: Bookmark
     let action: () -> Void
@@ -602,10 +692,17 @@ private struct BookmarkRow: View {
                 Image(systemName: "bookmark.fill")
                     .font(.caption)
                     .foregroundStyle(.tint)
-                Text(bookmark.snippet.isEmpty ? "（空行）" : bookmark.snippet)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .foregroundStyle(bookmark.snippet.isEmpty ? .secondary : .primary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(bookmark.snippet.isEmpty ? "（空行）" : bookmark.snippet)
+                        .foregroundStyle(bookmark.snippet.isEmpty ? .secondary : .primary)
+                    if let memo = bookmark.memo {
+                        Text(memo.replacingOccurrences(of: "\n", with: " "))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .lineLimit(1)
+                .truncationMode(.tail)
                 Spacer(minLength: 4)
                 Text("\(bookmark.line)行")
                     .font(.caption)
@@ -624,7 +721,7 @@ private struct BookmarkRow: View {
         .padding(.horizontal, 10)
         .onHover { isHovering = $0 }
         .animation(.easeOut(duration: 0.12), value: isHovering)
-        .help("\(bookmark.line)行目へ移動（外すときは右クリック）")
+        .help(bookmark.memo ?? "\(bookmark.line)行目へ移動（メモを書く・外すときは右クリック）")
     }
 }
 

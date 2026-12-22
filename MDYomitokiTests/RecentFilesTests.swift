@@ -18,6 +18,12 @@ struct RecentFilesTests {
         #expect(ProjectRoot.name(for: url) { _ in false } == "memo")
     }
 
+    @Test func pathIsRelativeToTheProjectFolder() {
+        let url = URL(fileURLWithPath: "/Users/me/dev/md-yomitoki/docs/spec/SPEC.md")
+        #expect(ProjectRoot.path(of: url) { $0.path == "/Users/me/dev/md-yomitoki/.git" } == "docs/spec/SPEC.md")
+        #expect(ProjectRoot.path(of: url) { _ in false } == "/Users/me/dev/md-yomitoki/docs/spec/SPEC.md")
+    }
+
     @Test func pinnedComeFirstAndOthersAreLimited() {
         var items = (0..<40).map { item("/f\($0).md", age: TimeInterval($0)) }
         items.append(item("/pinned-old.md", pinned: true, age: 1000))
