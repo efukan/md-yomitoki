@@ -43,6 +43,50 @@ struct JapaneseBoldTests {
     }
 }
 
+/// 字下げで書いたコードブロックの中は、前処理で書き換えない。
+struct IndentedCodeTests {
+    private let text = "$HOME/$USER と 本文**「重要」**です"
+
+    @Test(arguments: [
+        "本文\n\n    CODE",
+        "本文\n\n\tCODE",
+        "# 見出し\n    CODE",
+        "- 項目\n\n        CODE",
+        ">     CODE",
+        "[^1]: 脚注\n\n        CODE\n\n本文[^1]",
+        "　\n\n    CODE\n    CODE",
+    ])
+    func indentedCodeIsLeftAsWritten(template: String) {
+        let source = template.replacingOccurrences(of: "CODE", with: text)
+        #expect(Markdown.preprocess(source) == source)
+        #expect(!Markdown.render(source).html.contains("&lt;"))
+    }
+
+    /// 同じ字下げでも、リストや段落の続きは本文なので直す。
+    @Test(arguments: [
+        "- 項目\n\n    CODE",
+        "-　項目\n\n    CODE",
+        "1. 項目\n\n    CODE",
+        "本文\n    CODE",
+        "    code\nCODE",
+        "```\n    y\n```\nCODE",
+        "- a\n\n    ```\n    y\n    ```\nCODE",
+        "> ```\n>     y\n\nCODE",
+    ])
+    func indentedTextIsStillFixed(template: String) {
+        let processed = Markdown.preprocess(template.replacingOccurrences(of: "CODE", with: text))
+        #expect(processed.contains("<strong>「重要」</strong>"), "\(processed)")
+        #expect(processed.contains("class=\"math\""), "\(processed)")
+    }
+
+    /// 字下げのコードの中の ``` や $$ で、後ろの本文の前処理が止まったり、数式の囲みになったりしない。
+    @Test func fenceAndMathMarkersInIndentedCodeAreIgnored() {
+        #expect(Markdown.preprocess("    ```\n\n**「a」**x") == "    ```\n\n<strong>「a」</strong>x")
+        #expect(Markdown.preprocess("    $$\n    x\n    $$") == "    $$\n    x\n    $$")
+        #expect(Markdown.preprocess("$$\n\n本文\n\n    $$") == "$$\n\n本文\n\n    $$")
+    }
+}
+
 struct FullwidthMarkerTests {
     @Test func headingAndListMarkersAreRescued() {
         #expect(Markdown.rescueFullwidthMarker("#　見出し") == "# 見出し")

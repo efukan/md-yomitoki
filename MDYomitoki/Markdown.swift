@@ -23,32 +23,38 @@ enum Markdown {
     private static let extensionNames = ["table", "strikethrough", "autolink", "tagfilter", "tasklist"]
 
     static func render(_ source: String) -> RenderedMarkdown {
-        cmark_gfm_core_extensions_ensure_registered()
-        guard let parser = cmark_parser_new(options) else { return RenderedMarkdown() }
-        defer { cmark_parser_free(parser) }
-        for name in extensionNames {
-            if let ext = cmark_find_syntax_extension(name) {
-                cmark_parser_attach_syntax_extension(parser, ext)
-            }
-        }
-        preprocess(source).withCString { cmark_parser_feed(parser, $0, strlen($0)) }
-        guard let doc = cmark_parser_finish(parser) else { return RenderedMarkdown() }
-        defer { cmark_node_free(doc) }
-
         var result = RenderedMarkdown()
-        let anchors = collectOutlineAndCount(doc, into: &result)
-        result.anchors = Dictionary(anchors.map { ($1, $0) }, uniquingKeysWith: min)
-        if let cHTML = cmark_render_html(doc, options, cmark_parser_get_syntax_extensions(parser)) {
-            result.html = cHTML.withMemoryRebound(to: UInt8.self, capacity: 1) { bytes in
-                postprocess(UnsafeBufferPointer(start: bytes, count: strlen(cHTML)), anchors: anchors)
+        parse(preprocess(source)) { parser, doc in
+            let anchors = collectOutlineAndCount(doc, into: &result)
+            result.anchors = Dictionary(anchors.map { ($1, $0) }, uniquingKeysWith: min)
+            if let cHTML = cmark_render_html(doc, options, cmark_parser_get_syntax_extensions(parser)) {
+                result.html = cHTML.withMemoryRebound(to: UInt8.self, capacity: 1) { bytes in
+                    postprocess(UnsafeBufferPointer(start: bytes, count: strlen(cHTML)), anchors: anchors)
+                }
+                free(cHTML)
             }
-            free(cHTML)
         }
         if let count = frontMatterLineCount(source) {
             let lines = source.split(separator: "\n", omittingEmptySubsequences: false)
             result.html = frontMatterHTML(Array(lines[1..<(count - 1)]), lineCount: count) + result.html
         }
         return result
+    }
+
+    /// cmark で読んで body に渡す（読めなければ呼ばない）。
+    private static func parse(_ source: String, _ body: (UnsafeMutablePointer<cmark_parser>, UnsafeMutablePointer<cmark_node>) -> Void) {
+        cmark_gfm_core_extensions_ensure_registered()
+        guard let parser = cmark_parser_new(options) else { return }
+        defer { cmark_parser_free(parser) }
+        for name in extensionNames {
+            if let ext = cmark_find_syntax_extension(name) {
+                cmark_parser_attach_syntax_extension(parser, ext)
+            }
+        }
+        source.withCString { cmark_parser_feed(parser, $0, strlen($0)) }
+        guard let doc = cmark_parser_finish(parser) else { return }
+        defer { cmark_node_free(doc) }
+        body(parser, doc)
     }
 
     /// 空白・改行を除いた書記素の数。
@@ -269,7 +275,7 @@ enum Markdown {
             .replacingOccurrences(of: "\"", with: "&quot;")
     }
 
-    // MARK: - 前処理（行数は変えない。コードフェンスの中はスキップする）
+    // MARK: - 前処理（行数は変えない。コードブロックの中はスキップする）
 
     static func preprocess(_ source: String) -> String {
         // フロントマターは cmark に渡さない（水平線と見出しになってしまう）。行番号がずれないよう空行にする。
@@ -278,6 +284,9 @@ enum Markdown {
         guard frontMatter > 0 || contains(source[...], "\u{3000}") || contains(source[...], "**")
                 || contains(source[...], "$") else { return source }
         let lines = source.split(separator: "\n", omittingEmptySubsequences: false)
+        // 字下げのコードは行を見ただけではリストの続きと区別できないので、字下げがありそうな時だけ cmark に聞く
+        let codeLines = contains(source[...], "    ") || contains(source[...], "\t")
+            ? codeBlockLines(lines, frontMatter: frontMatter) : []
         var openFence: (char: Character, count: Int)?
         var mathBlockEnd: Int?  // `$$` だけの行で囲んだ数式の、閉じ側の行
         var out = ""
@@ -294,6 +303,8 @@ enum Markdown {
                 } else {
                     out += line
                 }
+            } else if codeLines.contains(index) {
+                out += line
             } else if let fence = fence(in: line) {
                 if let open = openFence {
                     if fence.char == open.char, fence.count >= open.count, fence.bare { openFence = nil }
@@ -304,8 +315,10 @@ enum Markdown {
             } else if openFence != nil {
                 out += line
             } else if isMathDelimiter(line),
-                      let end = lines[(index + 1)...].firstIndex(where: { isMathDelimiter($0) || fence(in: $0) != nil }),
-                      isMathDelimiter(lines[end]) {
+                      let end = lines.indices.dropFirst(index + 1).first(where: {
+                          codeLines.contains($0) || isMathDelimiter(lines[$0]) || fence(in: lines[$0]) != nil
+                      }),
+                      !codeLines.contains(end), isMathDelimiter(lines[end]) {
                 out += mathFence(line, opening: true)
                 mathBlockEnd = end
             } else {
@@ -317,6 +330,26 @@ enum Markdown {
             }
         }
         return out
+    }
+
+    /// コードブロック（字下げ・フェンス。リストや引用の中も）の行（0 始まり）。
+    /// 前処理の前の本文を読むが、全角スペースの見出し・リストは後で半角にするので、ここでも半角にして読む
+    /// （リストの続きの行をコードと取り違えないように）。
+    private static func codeBlockLines(_ lines: [Substring], frontMatter: Int) -> Set<Int> {
+        let source = lines.enumerated()
+            .map { $0.offset < frontMatter ? "" : rescueFullwidthMarker(String($0.element)) }
+            .joined(separator: "\n")
+        var result = Set<Int>()
+        parse(source) { _, doc in
+            guard let iter = cmark_iter_new(doc) else { return }
+            defer { cmark_iter_free(iter) }
+            while cmark_iter_next(iter) != CMARK_EVENT_DONE {
+                guard let node = cmark_iter_get_node(iter), cmark_node_get_type(node) == CMARK_NODE_CODE_BLOCK else { continue }
+                let start = Int(cmark_node_get_start_line(node)) - 1, end = Int(cmark_node_get_end_line(node)) - 1
+                if start <= end { result.formUnion(start...end) }
+            }
+        }
+        return result
     }
 
     // MARK: - 数式（GitHub と同じ書き方。描くのはプレビューの KaTeX）
