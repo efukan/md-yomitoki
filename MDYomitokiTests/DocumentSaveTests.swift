@@ -35,8 +35,50 @@ struct DocumentSaveTests {
         #expect(condition())
     }
 
+    /// 読み込んだ直後と同じく、描画ができるまで待つ（チェックボックスは描画が今の本文のものの時だけ効く）。
+    private func waitUntilRendered(_ model: DocumentModel) async throws {
+        try await waitUntil { model.hasRendered && model.marksAreCurrent }
+    }
+
+    /// 外部更新で上に行が増えた直後は、画面の行番号が古い。同じ行がチェックボックスでも切り替えない。
+    @Test func toggleWithAStaleLineNumberChangesNothing() async throws {
+        try await withDocument("- [ ] a\n") { model, url in
+            try await waitUntilRendered(model)
+            try write("- [ ] 足した\n- [ ] a\n", to: url)
+            model.reloadFromDisk()
+            model.toggleTask(line: 1)
+            #expect(model.text == "- [ ] 足した\n- [ ] a\n")
+            #expect(try contents(of: url) == "- [ ] 足した\n- [ ] a\n")
+        }
+    }
+
+    /// アプリの側の描画ができても、画面が描き替わる前に押した分は断る。実際のプレビューで確かめる。
+    @Test func clickOnAPreviewNotYetRedrawnChangesNothing() async throws {
+        try await withDocument("- [ ] a\n") { model, url in
+            try await waitUntilRendered(model)
+            let preview = PreviewView.Coordinator(model: model)
+            defer { preview.tearDown() }
+            preview.update(html: model.rendered.html, marks: model.marks)
+            try await waitUntil { preview.isDrawn }
+
+            try write("- [ ] 足した\n- [ ] a\n", to: url)
+            model.reloadFromDisk()
+            try await waitUntilRendered(model)
+            #expect(!preview.isDrawn)
+            let click = "document.querySelector('input[type=checkbox]').click()"
+            _ = try await preview.webView.evaluateJavaScript(click + "; 0")
+            #expect(try contents(of: url) == "- [ ] 足した\n- [ ] a\n")
+
+            preview.update(html: model.rendered.html, marks: model.marks)
+            try await waitUntil { preview.isDrawn }
+            _ = try await preview.webView.evaluateJavaScript(click + "; 0")
+            try await waitUntil { model.text == "- [x] 足した\n- [ ] a\n" }
+        }
+    }
+
     @Test func toggleDoesNotOverwriteAnUpdateNotYetNoticed() async throws {
         try await withDocument("- [ ] a\n") { model, url in
+            try await waitUntilRendered(model)
             var notices: [String] = []
             model.showNotice = { title, _ in notices.append(title) }
             try write("- [ ] a\n- [ ] AI が足した\n", to: url)
@@ -51,6 +93,7 @@ struct DocumentSaveTests {
 
     @Test func undoDoesNotOverwriteAnUpdateNotYetNoticed() async throws {
         try await withDocument("- [ ] a\n") { model, url in
+            try await waitUntilRendered(model)
             model.showNotice = { _, _ in }
             let undoManager = UndoManager()
             model.undoManager = undoManager
@@ -94,6 +137,7 @@ struct DocumentSaveTests {
 
     @Test func deletedFileIsRecreatedOnlyByAnExplicitSave() async throws {
         try await withDocument("- [ ] a\n") { model, url in
+            try await waitUntilRendered(model)
             try FileManager.default.removeItem(at: url)
             model.toggleTask(line: 1)
             #expect(!FileManager.default.fileExists(atPath: url.path))
@@ -105,6 +149,7 @@ struct DocumentSaveTests {
 
     @Test func lineEndingChangedOutsideIsKeptEvenBeforeItIsNoticed() async throws {
         try await withDocument("- [ ] a\r\n- [ ] b\r\n") { model, url in
+            try await waitUntilRendered(model)
             try write("- [ ] a\n- [ ] b\n", to: url)
             model.toggleTask(line: 1)
             #expect(try contents(of: url) == "- [x] a\n- [ ] b\n")
@@ -113,6 +158,7 @@ struct DocumentSaveTests {
 
     @Test func lineEndingChangedOutsideIsKeptOnSave() async throws {
         try await withDocument("\u{FEFF}- [ ] a\r\n- [ ] b\r\n") { model, url in
+            try await waitUntilRendered(model)
             try write("- [ ] a\n- [ ] b\n", to: url)
             model.reloadFromDisk()
             model.toggleTask(line: 1)

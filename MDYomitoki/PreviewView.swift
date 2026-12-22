@@ -36,6 +36,8 @@ struct PreviewView: NSViewRepresentable {
         private let model: DocumentModel
         private let baseURL: String
         private var html: String?
+        /// 画面が描き終えた HTML
+        private var drawnHTML: String?
         private var marks = PreviewMarks()
         private var isReady = false
         /// 外枠を読み込んだ直後の描画では、前回のスクロール位置を復元する。
@@ -149,6 +151,10 @@ struct PreviewView: NSViewRepresentable {
 
         /// 文書を描き終えている（最初の描画で位置を復元し終えた）。
         var hasShownDocument: Bool { isReady && !needsScrollRestore }
+
+        /// 画面が今の本文の描画を出している。違えば、画面から送られる行番号は使わない。
+        /// WebKit は画面からのメッセージと描画の完了を順に届けるので、描き直す前に押した分はここで分かる。
+        var isDrawn: Bool { isReady && drawnHTML == model.rendered.html }
 
         /// 印刷（toPDF が nil）か、印刷と同じページ割りで PDF に書き出す。
         /// ダークモードのまま印刷すると白い紙に明るい文字になるので、印刷の間だけライトの見た目にする（終わったら戻す）。
@@ -270,18 +276,21 @@ struct PreviewView: NSViewRepresentable {
                 }
             }
             // 復元のスクロールまで済ませてから表示するので、一番上が一瞬見えることもない。
-            callJS(body, arguments) { [weak self] in
+            callJS(body, arguments) { [weak self] succeeded in
+                if succeeded { self?.drawnHTML = html }
                 self?.webView.alphaValue = 1
             }
         }
 
         /// 引数はバインドして渡すので、HTML 文字列のエスケープ事故が起きない。
-        private func callJS(_ body: String, _ arguments: [String: Any], completion: (() -> Void)? = nil) {
+        private func callJS(_ body: String, _ arguments: [String: Any], completion: ((Bool) -> Void)? = nil) {
             webView.callAsyncJavaScript(body, arguments: arguments, in: nil, in: .page) { result in
                 if case .failure(let error) = result {
                     log.error("\(body, privacy: .public) failed: \(error, privacy: .public)")
+                    completion?(false)
+                } else {
+                    completion?(true)
                 }
-                completion?()
             }
         }
 
@@ -289,9 +298,15 @@ struct PreviewView: NSViewRepresentable {
 
         func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
             guard let body = message.body as? [String: Any], let type = body["type"] as? String else { return }
+            // 行番号を指して本文や基準を変える操作は、古い画面からなら断る
+            if ["toggleTask", "revertChange", "acceptChange"].contains(type), !isDrawn {
+                NSSound.beep()
+                return
+            }
             switch type {
             case "ready":
                 isReady = true
+                drawnHTML = nil
                 needsScrollRestore = true
                 if html == nil { webView.alphaValue = 1 }
                 sendRender()

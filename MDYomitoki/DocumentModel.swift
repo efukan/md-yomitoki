@@ -351,6 +351,11 @@ final class DocumentModel {
 
     /// プレビューのチェックボックスのクリック。未保存の編集が無ければすぐ保存する（AI の TODO に印を付ける用途）。
     func toggleTask(line: Int) {
+        // 古い描画の行番号は、今の本文では別の項目を指すことがある
+        guard marksAreCurrent else {
+            NSSound.beep()
+            return
+        }
         guard let newText = MarkdownFormatter.toggleTask(in: text, line: line) else { return }
         replaceText(with: newText, action: "チェックボックスの切り替え")
     }
@@ -703,8 +708,9 @@ final class DocumentModel {
         recomputeChanges()
     }
 
-    /// 見えている印が今の本文のものか（描き直しを待っている間の古い行番号で、別のかたまりを操作しないように）
-    private var marksAreCurrent: Bool {
+    /// 見えている印が今の本文のものか（描き直しを待っている間の古い行番号で、別の項目やかたまりを操作しないように）。
+    /// プレビューはさらに、画面が描き終えたかも確かめる（`PreviewView.Coordinator.isDrawn`）。
+    var marksAreCurrent: Bool {
         renderedText == text && (editor?.currentText ?? text) == text
     }
 
