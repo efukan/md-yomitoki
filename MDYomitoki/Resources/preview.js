@@ -775,7 +775,7 @@ function drawRuler() {
   }
   highlighted.ranges.forEach((range, i) => {
     if (!range.startContainer.isConnected) return;
-    const rect = range.getBoundingClientRect();
+    const rect = searchRect(range);
     add(i === highlighted.current ? 'current' : 'search', rect.top + y, rect.bottom + y, null);
   });
 
@@ -1096,10 +1096,17 @@ content.addEventListener('scroll', scheduleStickyHead, true);
 let searchNodes = [];  // [{ node, start }] 本文のテキストノードと、つなげた文字列での開始位置（UTF-16）
 let highlighted = { ranges: [], current: -1 };  // ハイライト中の一致（ルーラーに出す）
 
+// 検索の対象にしない、画面に出ない文字：KaTeX の読み上げ用の MathML と元の式、図の中の CSS と説明、
+// フロントマターの項目名の写し（開くと消える）
+const NOT_SEARCHABLE = '.katex-mathml, style, title, desc, .fm-keys';
+
 function collectText() {
   searchNodes = [];
   let text = '';
-  const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT);
+  const walker = document.createTreeWalker(content, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, (node) => {
+    if (node.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT;
+    return node.matches(NOT_SEARCHABLE) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP;
+  });
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     searchNodes.push({ node, start: text.length });
     text += node.data;
@@ -1124,6 +1131,20 @@ function locate(offset, isEnd) {
   return [entry.node, Math.min(offset - entry.start, entry.node.data.length)];
 }
 
+// node を中身に隠している閉じた details（内側から順）。summary の中は閉じていても見える。
+function collapsedAround(node) {
+  const found = [];
+  for (let el = node.parentElement; el && el !== content; el = el.parentElement) {
+    if (el.tagName === 'DETAILS' && !el.open && !el.querySelector(':scope > summary')?.contains(node)) found.push(el);
+  }
+  return found;
+}
+
+// 一致が画面のどこにあるか。閉じた折りたたみの中は矩形を持たないので、外側の折りたたみの位置。
+function searchRect(range) {
+  return (collapsedAround(range.startContainer).at(-1) ?? range).getBoundingClientRect();
+}
+
 function highlightSearch(ranges, current) {
   clearSearch();
   if (!window.CSS?.highlights || searchNodes.length === 0 || ranges.length === 0) return 0;
@@ -1140,10 +1161,12 @@ function highlightSearch(ranges, current) {
   if (domRanges.length === 0) return 0;
   if (current < 0) {
     // 画面に見えている位置以降で最初の一致
-    current = domRanges.findIndex((r) => r.getBoundingClientRect().bottom >= 0);
+    current = domRanges.findIndex((r) => searchRect(r).bottom >= 0);
     if (current < 0) current = 0;
   }
   current = Math.min(current, domRanges.length - 1);
+  // 今の一致が閉じた折りたたみ（フロントマターなど）の中なら開く
+  for (const details of collapsedAround(domRanges[current].startContainer)) details.open = true;
   highlighted = { ranges: domRanges, current };
   scheduleRuler();
   CSS.highlights.set('search', new Highlight(...domRanges));
@@ -1152,6 +1175,7 @@ function highlightSearch(ranges, current) {
   if (rect.top < TOP || rect.bottom > window.innerHeight - 40) {
     window.scrollBy(0, rect.top - window.innerHeight / 3);
   }
+  liveAnchor = captureAnchor();  // 開いて高さが変わっても、前の位置へ戻さないように
   return current;
 }
 
