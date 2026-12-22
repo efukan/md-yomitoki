@@ -706,16 +706,22 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate {
     /// 未保存の編集があれば保存するか確認する。閉じてよければ true。
     func confirmClose() -> Bool {
         guard model.isDirty else { return true }
+        // 監視の知らせがまだでも、外部の更新があれば先に取り込んで、聞き方を変える
+        model.reloadFromDisk()
+        let conflicted = model.pendingDiskText != nil
+        let name = model.url.lastPathComponent
         window?.makeKeyAndOrderFront(nil)
         let alert = NSAlert()
-        alert.messageText = "「\(model.url.lastPathComponent)」の変更を保存しますか？"
-        alert.informativeText = "保存しないと、変更内容は失われます。"
-        alert.addButton(withTitle: "保存")
+        alert.messageText = conflicted ? "「\(name)」は外部で更新されています。上書き保存しますか？" : "「\(name)」の変更を保存しますか？"
+        alert.informativeText = conflicted
+            ? "上書き保存すると外部での更新が失われ、保存しないと編集中の内容が失われます。"
+            : "保存しないと、変更内容は失われます。"
+        alert.addButton(withTitle: conflicted ? "上書き保存" : "保存")
         alert.addButton(withTitle: "キャンセル")
         alert.addButton(withTitle: "保存しない")
         switch alert.runModal() {
         case .alertFirstButtonReturn:
-            model.save()
+            model.save(overwrite: conflicted)
             return !model.isDirty
         case .alertThirdButtonReturn:
             return true

@@ -232,10 +232,15 @@ struct ContentView: View {
         if model.pendingDiskText != nil {
             Banner(text: "外部でファイルが更新されました。編集中の内容はまだ保存されていません。") {
                 Button("再読み込み（編集を破棄）") { model.discardEditsAndReload() }
-                Button("上書き保存") { model.save() }
+                Button("上書き保存") { model.save(overwrite: true) }
             }
         } else if let error = model.reloadError {
-            Banner(text: error) {}
+            Banner(text: error) {
+                // 読めない内容（大きすぎるなど）の時は ⌘S では書かないので、ここから上書きできるようにする
+                if model.isDirty {
+                    Button("上書き保存") { model.save(overwrite: true) }
+                }
+            }
         }
     }
 

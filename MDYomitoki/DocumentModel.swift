@@ -126,6 +126,8 @@ final class DocumentModel {
     @ObservationIgnored var onDirtyChange: ((Bool) -> Void)?
     /// 外部でファイルの内容が変わった（保留した場合も含む）。見ていないタブに印を付けるため。
     @ObservationIgnored var onExternalUpdate: (() -> Void)?
+    /// 操作できなかったことを知らせる（題と説明）。テストはダイアログを出さずに受け取る。
+    @ObservationIgnored var showNotice: @MainActor (String, String) -> Void = DocumentModel.runAlert
 
     init(url: URL) {
         self.url = url
@@ -233,6 +235,8 @@ final class DocumentModel {
             return
         }
         if isDirty || isEditing {
+            // もうバナーを出している内容なら、回数を数え直さない（保存を断るたびに読み直すため）
+            guard newText != pendingDiskText else { return }
             pendingDiskText = newText
         } else {
             applyExternal(newText)
@@ -364,6 +368,15 @@ final class DocumentModel {
         }
         let oldText = text
         let wasClean = hasNoUnsavedEdits
+        // すぐ保存する時は、本文を変える前にディスクを確かめる（AI が書いた直後は監視の知らせがまだ届いていない。
+        // 変えてから断ると、古い内容への操作が未保存の編集として残る）
+        if wasClean {
+            let disk = checkDisk()
+            guard disk == .unchanged else {
+                refuseStaleChange(disk)
+                return
+            }
+        }
         // エディタがあれば本文の編集として映す（外部更新と違って、エディタの取り消しの履歴を消さない）
         if editor?.applyWithoutUndo(from: text, to: newText) != true {
             text = newText
@@ -375,24 +388,78 @@ final class DocumentModel {
         clearLatestChanges()
         refreshDerived()
         updateDirty()
-        if wasClean { save() }
+        if wasClean && isDirty { write() }
         if isSearching { scheduleSearch(delay: 300) }
     }
 
+    /// 書き換えを断って読み直す。取り消し・やり直しの最中に呼ばれることがあり、読み直すと取り消しの履歴を消すので、
+    /// 一拍おいてから行う。
+    private func refuseStaleChange(_ disk: DiskState) {
+        NSSound.beep()
+        Task {
+            reloadFromDisk()
+            // 無い・読めない時は、読み直した時のバナーで知らせる
+            guard disk == .changed else { return }
+            showNotice("ファイルを書き換えませんでした", "ファイルがたった今、外部で更新されました。新しい内容を確かめてから、もう一度操作してください。")
+        }
+    }
+
     /// Cmd+S。元の文字コード・改行コード・BOM のまま、アトミックに書き込む。
-    func save() {
+    /// ディスクが最後に読み書きした内容と違えば書かずに読み直す（未保存の編集があるのでバナーになる）。
+    /// ファイルが無ければ作り直す。overwrite はバナーの「上書き保存」で、確かめずに書く。
+    func save(overwrite: Bool = false) {
         guard isDirty || pendingDiskText != nil else { return }
+        if !overwrite {
+            let disk = checkDisk()
+            guard disk == .unchanged || disk == .missing else {
+                NSSound.beep()
+                reloadFromDisk()
+                return
+            }
+        }
+        write()
+    }
+
+    private enum DiskState {
+        /// 本文は最後に読み書きした内容のまま
+        case unchanged
+        case changed, missing
+        /// 大きすぎる・文字コードを判別できないなど（中身が分からないので、書かない）
+        case unreadable
+    }
+
+    /// 書き込む直前の確かめ。改行コードや BOM だけが変わっていれば、覚え直してそのまま書けるようにする。
+    private func checkDisk() -> DiskState {
+        do {
+            let (diskText, diskFormat) = try Self.readText(at: url)
+            guard diskText == savedText else { return .changed }
+            format = diskFormat
+            return .unchanged
+        } catch CocoaError.fileReadNoSuchFile {
+            return .missing
+        } catch {
+            return .unreadable
+        }
+    }
+
+    private func write() {
         do {
             try format.encode(text).write(to: url, options: .atomic)
             savedText = text
             pendingDiskText = nil
+            reloadError = nil
             updateDirty()
             refreshModifiedAt()
         } catch {
-            let alert = NSAlert(error: error)
-            alert.messageText = "保存できませんでした"
-            alert.runModal()
+            showNotice("保存できませんでした", error.localizedDescription)
         }
+    }
+
+    private static func runAlert(title: String, text: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = text
+        alert.runModal()
     }
 
     private func updateDirty() {
@@ -642,29 +709,19 @@ final class DocumentModel {
     }
 
     /// 1か所の変更を基準の内容に戻す（line は `LineHunk.line`）。⌘Z で取り消せる。
-    /// 未保存の編集が無ければすぐ保存するので、その前にファイルが読んだ時のままか確かめる
-    /// （AI が書いた直後で監視の知らせがまだ届いていない時に、その内容を上書きしないように）。
     func revertChange(line: Int) {
         guard marksAreCurrent else {
             NSSound.beep()
             return
         }
-        let text = text, baseline = baseline, url = url
+        let text = text, baseline = baseline
         Task { [weak self] in
-            let (reverted, disk) = await Task.detached(priority: .userInitiated) {
-                (LineDiff.reverting(hunkAt: line, from: baseline, to: text), try? DocumentModel.readText(at: url).0)
+            let reverted = await Task.detached(priority: .userInitiated) {
+                LineDiff.reverting(hunkAt: line, from: baseline, to: text)
             }.value
             guard let self else { return }
             guard let reverted, self.text == text, self.baseline == baseline else {
                 NSSound.beep()
-                return
-            }
-            if self.hasNoUnsavedEdits, disk != self.savedText {
-                self.reloadFromDisk()
-                let alert = NSAlert()
-                alert.messageText = "変更を戻しませんでした"
-                alert.informativeText = "ファイルがたった今、外部で更新されました。新しい内容を確かめてから、もう一度操作してください。"
-                alert.runModal()
                 return
             }
             self.replaceText(with: reverted, action: "変更を戻す")
