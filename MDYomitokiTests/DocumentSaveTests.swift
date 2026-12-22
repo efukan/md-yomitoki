@@ -158,6 +158,21 @@ struct DocumentSaveTests {
         }
     }
 
+    /// 英数字だけ・改行なしの内容からは文字コードや改行コードが分からないので、読み直しても忘れない。
+    @Test func formatIsNotForgottenWhenTheContentCannotShowIt() async throws {
+        try await withDocument("") { _, url in
+            try "日本語\r\n".data(using: .shiftJIS)!.write(to: url)
+            let model = DocumentModel(url: url)
+            model.load()
+            model.editorTextDidChange("abc")
+            model.save()
+            model.reloadFromDisk()  // 自分の保存でも監視の知らせは届く
+            model.editorTextDidChange("あ\nい")
+            model.save()
+            #expect(try Data(contentsOf: url) == "あ\r\nい".data(using: .shiftJIS))
+        }
+    }
+
     @Test func lineEndingChangedOutsideIsKeptOnSave() async throws {
         try await withDocument("\u{FEFF}- [ ] a\r\n- [ ] b\r\n") { model, url in
             try await waitUntilRendered(model)

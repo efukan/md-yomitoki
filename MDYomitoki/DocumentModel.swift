@@ -227,13 +227,13 @@ final class DocumentModel {
             return
         }
         retriedEmptyRead = false
-        // 改行コードや BOM だけが変わることもあるので、本文が同じでも覚え直す（次の保存で元に戻さないように）
-        format = newFormat
         // 自分の保存（内容が同じ）ならここで止まる
         guard newText != savedText else {
+            adoptFormat(newFormat)
             pendingDiskText = nil
             return
         }
+        format = newFormat
         if isDirty || isEditing {
             // もうバナーを出している内容なら、回数を数え直さない（保存を断るたびに読み直すため）
             guard newText != pendingDiskText else { return }
@@ -438,13 +438,23 @@ final class DocumentModel {
         do {
             let (diskText, diskFormat) = try Self.readText(at: url)
             guard diskText == savedText else { return .changed }
-            format = diskFormat
+            adoptFormat(diskFormat)
             return .unchanged
         } catch CocoaError.fileReadNoSuchFile {
             return .missing
         } catch {
             return .unreadable
         }
+    }
+
+    /// 本文が同じで改行コードや BOM だけが変わることもあるので、覚え直す（次の保存で元に戻さないように）。
+    /// ただし改行の無い内容からは改行コードが、英数字だけの内容からは文字コードが分からないので、前のままにする。
+    private func adoptFormat(_ diskFormat: FileFormat) {
+        var adopted = diskFormat
+        if !savedText.utf8.contains(10) { adopted.lineEnding = format.lineEnding }
+        // BOM があれば UTF-8 と分かる
+        if !adopted.hasBOM && savedText.utf8.allSatisfy({ $0 < 0x80 }) { adopted.encoding = format.encoding }
+        format = adopted
     }
 
     private func write() {
