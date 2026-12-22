@@ -287,8 +287,18 @@ function applyMarks(marks) {
     }
     const leaves = blocks.filter((el) => !el.querySelector('[data-sourcepos]'));
     const deletions = new Map();  // 削除の位置 → 削除の印を付けた要素と、印が上端か下端か
+    // 印を付けるのは、文書順で最初の「開始行が削除の位置以上」の葉。削除の位置ごとに先頭から探すと大きな文書で
+    // 2乗になるので、そこまでの開始行の最大を並べて二分探索する（脚注で行番号が戻っても、選ぶ葉は同じ）。
+    let reached = 0;
+    const reach = leaves.map((el) => (reached = Math.max(reached, startLine(el))));
     for (const line of marks.deleted) {
-      const leaf = leaves.find((l) => startLine(l) >= line);
+      let lo = 0, hi = reach.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (reach[mid] < line) lo = mid + 1;
+        else hi = mid;
+      }
+      const leaf = leaves[lo];
       const target = leaf ?? leaves.at(-1);
       if (!target) continue;
       // 表のセルなら行に付ける
@@ -301,16 +311,20 @@ function applyMarks(marks) {
   placeOverlays();
 }
 
+// 行ごとに子要素を探すと、長いリストや表の全体が変わった時に行数の2乗になる（10,000 項目で 20 秒を超えた）ので、
+// 子要素が受け持つ行を一度だけ塗ってから、塗られていない行があるかを調べる。
 function ownsAny(el, ranges) {
   const s = startLine(el), e = endLine(el);
-  const children = [...el.querySelectorAll('[data-sourcepos]')];
-  if (children.length === 0) return ranges.some(([a, b]) => a <= e && s <= b);
-  for (const [a, b] of ranges) {
-    for (let line = Math.max(a, s); line <= Math.min(b, e); line++) {
-      if (!children.some((child) => startLine(child) <= line && line <= endLine(child))) return true;
-    }
+  const overlapping = ranges.filter(([a, b]) => a <= e && s <= b);
+  if (overlapping.length === 0) return false;
+  const children = el.querySelectorAll('[data-sourcepos]');
+  if (children.length === 0) return true;
+  const covered = new Uint8Array(Math.max(0, e - s + 1));
+  for (const child of children) {
+    const from = Math.max(s, startLine(child)), to = Math.min(e, endLine(child));
+    if (from <= to) covered.fill(1, from - s, to - s + 1);
   }
-  return false;
+  return overlapping.some(([a, b]) => covered.subarray(Math.max(a, s) - s, Math.min(b, e) - s + 1).includes(0));
 }
 
 // MARK: - 付箋
@@ -592,15 +606,18 @@ function placeChangeMarks() {
       deletions.set(edge, { entries: [entry], below: !entry.deletion.before });
     }
   }
-  const right = columnRight();
+  // 本文の列の位置は印を入れる前に読んでおき、行数の印の大きさは全部入れてから読む
+  // （入れるたびに読むと、そのたびに配置し直しになり、削除が多い大きな文書で 10 秒を超えた）
+  const left = columnLeft(), right = columnRight();
+  const badges = [];
   for (const [edge, { entries, below }] of deletions) {
     // 赤線（2px）は要素の上端のすぐ上か、下端のすぐ下に引く。三角と行数の印はその中心にそろえる。
     // 要素の影や枠で描くと、要素の角の丸み（移動した時に光らせる枠など）に沿って端が曲がるので、重ねた層に引く。
     const middle = below ? edge + 1 : edge - 1;
     const line = document.createElement('div');
     line.className = 'cdline';
-    line.style.left = `${columnLeft() + window.scrollX}px`;
-    line.style.width = `${right - columnLeft()}px`;
+    line.style.left = `${left + window.scrollX}px`;
+    line.style.width = `${right - left}px`;
     line.style.top = `${middle - 1}px`;
     gutter.appendChild(line);
     // 三角の左端は変更の線の左端にそろえる（先が赤線の始まりに近づく）。三角は当たり判定の中で (4, 2) から 6×8。
@@ -616,10 +633,14 @@ function placeChangeMarks() {
       mark._deleted = true;
       gutter.appendChild(mark);
     }
-    const left = Math.min(right + CHANGE_GAP, window.innerWidth - 12 - badge.offsetWidth);
-    badge.style.left = `${window.scrollX + left}px`;
-    badge.style.top = `${middle - badge.offsetHeight / 2}px`;
+    badges.push({ badge, middle });
   }
+  const sizes = badges.map(({ badge }) => [badge.offsetWidth, badge.offsetHeight]);
+  badges.forEach(({ badge, middle }, i) => {
+    const [width, height] = sizes[i];
+    badge.style.left = `${window.scrollX + Math.min(right + CHANGE_GAP, window.innerWidth - 12 - width)}px`;
+    badge.style.top = `${middle - height / 2}px`;
+  });
 }
 
 // 本文の列の左端にそろえ、マウスの少し下に出す。下に収まらなければ上に出す。
